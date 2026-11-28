@@ -186,6 +186,8 @@ class Synth:
             capped = seconds >= (self.cap(jobs[i][2]) - 300) / 12.5 * 0.98
             return abs(wpm - self.cfg["target_wpm"]) + (1000 if capped else 0), round(wpm, 1), capped
 
+        if not jobs:
+            return
         if self.server:
             yield from self.served(jobs, judge)
             return
