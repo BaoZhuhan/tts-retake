@@ -132,7 +132,7 @@ class Worker:
 
     def loop(self):
         threading.Thread(target=self.heartbeat, daemon=True).start()
-        last_work, misses = time.time(), 0
+        last_work, misses, fails = time.time(), 0, 0
         me = {"id": self.id, "kind": self.kind, "host": socket.gethostname(), "handle": self.handle}
         while time.time() - last_work < 60 * self.cfg["scheduler"]["idle_minutes"] and misses < 40:
             try:
@@ -171,11 +171,19 @@ class Worker:
             except Exception as e:
                 results = [{"ok": False, "error": repr(e)[-3000:]}] * len(tasks)
             self.tasks, last_work = [], time.time()
+            fails = 0 if any(r.get("ok") for r in results) else fails + 1
+            if any("CUDA" in str(r.get("error", "")) or "out of memory" in str(r.get("error", "")) for r in results):
+                for e in self.engines.values():
+                    e.close()
+                self.one_engine = True
             for t, result in zip(tasks, results):
                 try:
                     call(self.info, "/done", {"worker": self.id, "dialogue": t["dialogue"], "result": result})
                 except OSError:
                     pass
+            if fails >= self.cfg["scheduler"]["max_worker_failures"]:
+                self.release(f"{fails} failed tasks in a row")
+                break
         for e in self.engines.values():
             e.close()
 
