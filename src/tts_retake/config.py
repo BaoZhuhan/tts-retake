@@ -9,7 +9,7 @@ DEFAULTS = {
     "job": {"input": "", "output": "", "limit": 0},
     "synth": {"class": "tts_retake.synth:Synth", "moss_cli_dir": "", "model": "OpenMOSS-Team/MOSS-TTSD-v1.0",
               "codec": "OpenMOSS-Team/MOSS-Audio-Tokenizer", "temperature": 1.1, "top_p": 0.9, "top_k": 50,
-              "repetition_penalty": 1.1, "attempts": 3, "rate_wpm": [110, 225], "target_wpm": 160, "duration_control": True,
+              "repetition_penalty": 1.1, "attempts": 3, "rate_wpm": [110, 225], "target_wpm": 160, "take_policy": "rate", "duration_control": True,
               "max_chunk_words": 700, "min_chunk_words": 250, "cut_pause": 5.0, "low_vram_below_gb": 30, "batch": 8, "fast": True, "group": 4,
               "sglang": {"command": "", "config": "", "concurrency": 8, "start_minutes": 20, "min_gb": 30, "ttsd_min_gb": 80}},
     "check": {"class": "tts_retake.check:Checker", "asr": "fw:small.en", "asr_multilingual": {"de": "fw:large-v3", "es": "fw:large-v3", "fr": "fw:large-v3", "zh": "fw5:large-v3"}, "speaker_model": "speechbrain/spkrec-ecapa-voxceleb",

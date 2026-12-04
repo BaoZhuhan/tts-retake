@@ -8,7 +8,7 @@ import sys
 import time
 
 from .dialogue import Folder, write_json
-from .language import units
+from .language import LANGS, units
 
 
 class Synth:
@@ -110,7 +110,6 @@ class Synth:
         straight into the freed slot (unless another take of that job is still running), so no round waits for its slowest
         take and only each job's best take is decoded. Idle slots start with extra takes of the same jobs. Returns (audio, takes)
         per job."""
-        low, high = self.cfg["rate_wpm"]
         n, extra = divmod(self.fast.slots, len(jobs))
         order = [i for i in range(len(jobs)) for _ in range(min(max(1, n + (i < extra)), self.cfg["attempts"]))]
         issued, flying, best = dict.fromkeys(range(len(jobs)), 0), dict.fromkeys(range(len(jobs)), 0), {}
@@ -122,10 +121,10 @@ class Synth:
             i = order[p]
             flying[i] -= 1
             wpm = jobs[i][2] / max(frames / 12.5, 1e-6) * 60
-            score = abs(wpm - self.cfg["target_wpm"]) + (1000 if capped else 0)
+            score = self.score(wpm, capped, p)
             if i not in best or score < best[i][0]:
                 best[i] = (score, p, wpm, capped)
-            if (low <= best[i][2] <= high and not best[i][3]) or flying[i] or issued[i] >= self.cfg["attempts"]:
+            if self.good(best[i][2], best[i][3]) or flying[i] or issued[i] >= self.cfg["attempts"]:
                 return False
             order.append(i)
             issued[i] += 1
@@ -135,7 +134,7 @@ class Synth:
         takes = [jobs[i] for i in order]
         res = self.fast.generate(**self.inputs(takes), max_new_tokens=[self.cap(job[2]) for job in takes], retake=retake,
                                  **self.decoding)
-        return [(a, issued[i]) for i, a in enumerate(self.audio([res[best[i][1]] for i in range(len(jobs))]))]
+        return [(a, issued[i], best[i][3]) for i, a in enumerate(self.audio([res[best[i][1]] for i in range(len(jobs))]))]
 
     def served(self, jobs, judge):
         """Takes as concurrent SGLang requests: idle slots start with extra takes of the same jobs, a finished take that leaves its
@@ -143,7 +142,6 @@ class Synth:
         is yielded as it settles."""
         from concurrent.futures import FIRST_COMPLETED, wait
 
-        low, high = self.cfg["rate_wpm"]
         grids = [self.inputs([job])["input_ids"][0].tolist() for job in jobs]
         n, extra = divmod(self.server.slots, len(jobs))
         issued, best, flying = dict.fromkeys(range(len(jobs)), 0), {}, {}
@@ -151,7 +149,7 @@ class Synth:
         def submit(i):
             issued[i] += 1
             body = {"input": "-", "prompt_rows": grids[i], "max_new_tokens": self.cap(jobs[i][2]), "moss_sampling": self.decoding}
-            flying[self.server.pool.submit(self.server.speak, body)] = i
+            flying[self.server.pool.submit(self.server.speak, body)] = (i, issued[i])
 
         for i in range(len(jobs)):
             for _ in range(min(max(1, n + (i < extra)), self.cfg["attempts"])):
@@ -159,32 +157,41 @@ class Synth:
         while flying:
             done, _ = wait(flying, return_when=FIRST_COMPLETED)
             for fut in done:
-                i = flying.pop(fut)
+                i, n_take = flying.pop(fut)
                 audio, _ = fut.result()
-                score, wpm, capped = judge(i, audio)
+                score, wpm, capped = judge(i, audio, n_take)
                 if i not in best or score < best[i][0]:
                     best[i] = (score, audio, wpm, capped)
-                if i in flying.values():
+                if i in (j for j, _ in flying.values()):
                     continue
-                if not (low <= best[i][2] <= high and not best[i][3]) and issued[i] < self.cfg["attempts"]:
+                if not self.good(best[i][2], best[i][3]) and issued[i] < self.cfg["attempts"]:
                     submit(i)
                 else:
-                    yield i, (best[i][0], best[i][1], issued[i], best[i][2])
+                    yield i, (best[i][0], best[i][1], issued[i], best[i][2], best[i][3])
+
+    def good(self, wpm, capped):
+        """A take that ends its job: not cut at the cap, and (take_policy "rate") inside rate_wpm."""
+        low, high = self.cfg["rate_wpm"]
+        return not capped and (self.cfg["take_policy"] == "first" or low <= wpm <= high)
+
+    def score(self, wpm, capped, n_take):
+        """Lower is better. "rate": nearest target_wpm; "first": the earliest issued take that is not cut at the cap."""
+        rest = n_take if self.cfg["take_policy"] == "first" else abs(wpm - self.cfg["target_wpm"])
+        return rest + (1000 if capped else 0)
 
     @staticmethod
     def cap(words):
         return int(words / 2.5 * 12.5 * 1.8) + 300
 
     def chunks(self, jobs):
-        """Yields (job index, (score, audio, takes, wpm)) as each job settles: in the rate window and not cut at the cap, or
-        out of attempts."""
-        low, high = self.cfg["rate_wpm"]
+        """Yields (job index, (score, audio, takes, wpm, capped)) as each job settles: a good take (see good()), or out of
+        attempts."""
 
-        def judge(i, audio):
+        def judge(i, audio, n_take=0):
             seconds = len(audio) / self.sr
             wpm = jobs[i][2] / max(seconds, 1e-6) * 60
             capped = seconds >= (self.cap(jobs[i][2]) - 300) / 12.5 * 0.98
-            return abs(wpm - self.cfg["target_wpm"]) + (1000 if capped else 0), round(wpm, 1), capped
+            return self.score(wpm, capped, n_take), round(wpm, 1), capped
 
         if not jobs:
             return
@@ -192,21 +199,21 @@ class Synth:
             yield from self.served(jobs, judge)
             return
         if self.cfg["fast"]:
-            for i, (audio, takes) in enumerate(self.generate(self.streamed, jobs)):
+            for i, (audio, takes, capped) in enumerate(self.generate(self.streamed, jobs)):
                 score, wpm, _ = judge(i, audio)
-                yield i, (score, audio, takes, wpm)
+                yield i, (score, audio, takes, wpm, capped)
             return
         best, used, todo = {}, dict.fromkeys(range(len(jobs)), 0), list(range(len(jobs)))
         while todo:
             for i, audio in zip(todo, self.generate(self.batch, [jobs[i] for i in todo])):
                 used[i] += 1
-                score, wpm, capped = judge(i, audio)
+                score, wpm, capped = judge(i, audio, used[i])
                 if i not in best or score < best[i][0]:
                     best[i] = (score, audio, used[i], wpm, capped)
-            good = {i for i in todo if low <= best[i][3] <= high and not best[i][4]}
+            good = {i for i in todo if self.good(best[i][3], best[i][4])}
             for i in todo:
                 if i in good or used[i] >= self.cfg["attempts"]:
-                    yield i, best[i][:4]
+                    yield i, best[i]
             todo = [i for i in todo if i not in good and used[i] < self.cfg["attempts"]]
 
     def run(self, folder) -> dict:
@@ -232,7 +239,8 @@ class Synth:
             turns = plan["turns"][a:b]
             body = "".join(f"[S{1 if t['speaker'] == first else 2}] {t['text']} " for t in turns)
             prefix, prompt = prompts[turns[0]["speaker"]]
-            jobs.append((self.norm(self.merge(prefix + body)), prompt, sum(units(t["text"]) for t in turns), codes))
+            words = sum(units(t["text"]) for t in turns) * LANGS[plan.get("language", "en")][1]
+            jobs.append((self.norm(self.merge(prefix + body)), prompt, words, codes))
         return f, todo, jobs
 
     def run_many(self, folders) -> list:
@@ -240,10 +248,11 @@ class Synth:
         work = [self.jobs(folder) for folder in folders]
         where = [(f, k) for f, todo, _ in work for k in todo]
         started = time.time()
-        for i, (_, audio, attempts, wpm) in self.chunks([job for *_, jobs in work for job in jobs]):
+        for i, (_, audio, attempts, wpm, capped) in self.chunks([job for *_, jobs in work for job in jobs]):
             (f, k), seconds = where[i], round(time.time() - started, 1)
             tmp = f.path(f".chunk_{k:03d}.tmp.wav")
             self.sf.write(str(tmp), audio, self.sr)
             tmp.replace(f.chunk(k))
-            write_json(f.chunk(k, "attempts.json"), {"attempts": attempts, "wpm": wpm, "seconds": seconds})
+            write_json(f.chunk(k, "attempts.json"), {"attempts": attempts, "wpm": wpm, "token_limit_reached": bool(capped),
+                                                    "seconds": seconds})
         return [{"made": todo} for _, todo, _ in work]
