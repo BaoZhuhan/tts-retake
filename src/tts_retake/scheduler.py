@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -21,13 +22,19 @@ def rate_off(c, th) -> float:
     return max(lo - w, w - hi, 0.0)
 
 
+def kinds(c) -> set:
+    """Problem kinds of a verdict chunk: its reasons without numbers, turn lists and quoted words."""
+    return {" ".join(re.sub(r"[\d.,%-]+|\bs$", " ", r.split(":")[0]).split()) for r in c["fail"] + c["suspect"]}
+
+
 def better(new, new_q, old, old_q, th) -> bool:
-    """Strict Pareto keep rule for a retake: lower (status rank, distance outside the speaking-rate band, missing + added) and
-    neither missing nor added words up, so no retake trades one problem for another."""
+    """Strict Pareto keep rule for a retake: lower (status rank, distance outside the speaking-rate band, missing + added),
+    neither missing nor added words up, and no kind of problem the old take did not have, so no retake trades one problem
+    for another."""
     rank = {"fail": 2, "suspect": 1}
     err = lambda q: q["metrics"]["missing"] + q["metrics"]["added"]
     return ((rank.get(new["status"], 0), rate_off(new, th), err(new_q)) < (rank.get(old["status"], 0), rate_off(old, th), err(old_q))
-            and all(new_q["metrics"][m] <= old_q["metrics"][m] + 0.001 for m in ("missing", "added")))
+            and all(new_q["metrics"][m] <= old_q["metrics"][m] + 0.001 for m in ("missing", "added")) and kinds(new) <= kinds(old))
 
 
 def reindex(held, k):

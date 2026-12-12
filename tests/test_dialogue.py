@@ -33,6 +33,13 @@ class DialogueTest(unittest.TestCase):
         turns[0]["pause"] = 7
         self.assertEqual(pauses(turns, "x")[0], 7.0)
 
+    def test_no_chunk_opens_with_a_silent_turn(self):
+        turns = dialogue()["turns"]
+        turns[3]["text"] = "..."
+        chunks = chunk_turns(turns, [1.0] * len(turns), 12, 4, 5.0)
+        self.assertTrue(all(turns[a]["text"] != "..." for a, _ in chunks))
+        self.assertEqual([t for c in chunks for t in range(*c)], list(range(len(turns))))
+
     def test_chunks_cover_all_turns(self):
         turns = dialogue()["turns"]
         chunks = chunk_turns(turns, [1.0] * len(turns), 12, 4, 5.0)

@@ -1,6 +1,7 @@
 """Per-language word-error scoring: spelling-only differences between script and transcript are not errors."""
 import unittest
 
+from tts_retake.language import silent, speakable
 from tts_retake.scoring import check_tokens, text_rates
 
 
@@ -28,6 +29,11 @@ class ScoringTest(unittest.TestCase):
 
     def test_syllable_chain(self):
         self.assertEqual(text_rates("Es retroperitoneal, re-tro-pe-ri-to-ne-al.", "Es retroperitoneal, retroperitoneal.", "es"), (0.0, 0.0))
+
+    def test_spelled_letters_are_written_to_be_spelled(self):
+        self.assertEqual(speakable("Montélukast. M-O-N-T-É-L-U-K-A-S-T."), "Montélukast. M. O. N. T. É. L. U. K. A. S. T.")
+        self.assertEqual(speakable("Call A. B. Smith about the U.S. trip."), "Call A. B. Smith about the U.S. trip.")
+        self.assertTrue(silent("……") and silent("...") and not silent("Hm."))
 
     def test_korean_by_syllable(self):
         self.assertEqual(check_tokens("괜찮아요 감사합니다", "ko"), list("괜찮아요감사합니다"))

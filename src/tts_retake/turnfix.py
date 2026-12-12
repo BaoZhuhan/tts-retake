@@ -5,6 +5,7 @@ held, so the spliced chunk is checked like any retake and kept only if it is bet
 from __future__ import annotations
 
 import difflib
+import functools
 import json
 import re
 import shutil
@@ -13,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from .dialogue import Folder, key, read_json, write_json
-from .language import tokens
+from .language import silent, tokens
 
 HOP = 0.02
 SENT = re.compile(r"(?<=[.!?。！？…])\s*")
@@ -41,12 +42,33 @@ def trim(text, keep_end, limit=20):
     return " ".join(reversed(out) if keep_end else out)
 
 
-def context(turns, t):
-    """[a, b): one turn before the target (two if that one is short) and one after."""
+def context(turns, t, voice=False):
+    """[a, b): one turn before the target (two if that one is short) and one after. A voice problem, or a silent turn among
+    the two before, starts the context at the target: after a silent turn ('...') MOSS-TTSD keeps the silent speaker's voice
+    for the next turn (24% of single-turn voice swaps in a seven-language run; usable draws rose from 0-1 to 7-18 of 20)."""
+    if voice or any(silent(x["text"]) for x in turns[max(0, t - 2):t]):
+        return t, min(len(turns), t + 2)
     a = max(0, t - 1)
     if a > 0 and len(tokens(turns[a]["text"])) < 4:
         a -= 1
     return a, min(len(turns), t + 2)
+
+
+def kana_text(text):
+    """Japanese synthesis text with every kanji word as its hiragana reading (MOSS-TTSD misreads medical kanji: 子宮 as
+    こみや); needs fugashi with unidic-lite, else the text is kept."""
+    try:
+        import fugashi
+    except ImportError:
+        return text
+    out = []
+    for w in fugashi.Tagger()(text):
+        k = w.feature.kana
+        if re.search(r"[一-鿿々]", w.surface) and k and k != "*":
+            out.append("".join(chr(ord(c) - 96) if "ァ" <= c <= "ヶ" else c for c in k))
+        else:
+            out.append(w.surface)
+    return "".join(out)
 
 
 def jobs_dir(f, name=None) -> Path:
@@ -63,8 +85,9 @@ def start(f, plan, c, state, rp) -> bool:
     done[name] = done.get(name, 0) + 1
     voice = any(w in r for r in c["fail"] + c["suspect"] for w in VOICE)
     for t in turns:
-        a, b = context(plan["turns"], t)
-        ctx = [dict(x, text=trim(x["text"], i < t - a)) if i != t - a else dict(x) for i, x in enumerate(plan["turns"][a:b])]
+        a, b = context(plan["turns"], t, voice)
+        target = dict(plan["turns"][t], text=kana_text(plan["turns"][t]["text"]) if plan["language"] == "ja" else plan["turns"][t]["text"])
+        ctx = [dict(x, text=trim(x["text"], i < t - a)) if i != t - a else target for i, x in enumerate(plan["turns"][a:b])]
         sub = {k: plan[k] for k in ("id", "language", "speakers", "order") if k in plan}
         sub.update(turns=ctx, pauses=plan["pauses"][a:b], chunks=[[0, b - a]])
         for j in range(rp["turn_draws"]):
@@ -144,13 +167,23 @@ def level(y, sr):
     return float(np.percentile(frames_db(y, sr), 75))
 
 
-def speaker_stats(plan, q, y, sr, spk):
-    """Median seconds per scoring unit and 75th-percentile level of this speaker's well-aligned turns in the chunk."""
+def speaker_stats(f, plan, verdict, spk):
+    """Median seconds per scoring unit and 75th-percentile level of this speaker's well-aligned turns over the whole dialogue,
+    leaving out every turn behind a problem (a chunk's own level is off when its turns carry the wrong voice)."""
+    import soundfile as sf
+
     from .scoring import check_tokens
 
+    flagged = {t for c in verdict.get("chunks", []) for ts in c.get("turns_by_reason", {}).values() for t in ts}
     spu, lev = [], []
-    for r in q["turns"]:
-        if r["speaker"] == spk and "s" in r and r["found"] >= 0.8 and r["words"] >= 5:
+    for k in range(len(plan["chunks"])):
+        q = read_json(f.chunk(k, "check.json"))
+        rows = [r for r in (q or {}).get("turns", []) if r["speaker"] == spk and "s" in r and r["found"] >= 0.8 and r["words"] >= 5
+                and r["turn"] not in flagged]
+        if not rows or not f.chunk(k).exists():
+            continue
+        y, sr = sf.read(str(f.chunk(k)), dtype="float32")
+        for r in rows:
             spu.append((r["e"] - r["s"]) / max(1, len(check_tokens(plan["turns"][r["turn"]]["text"], plan["language"]))))
             lev.append(level(y[int(r["s"] * sr):int(r["e"] * sr)], sr))
     return (float(np.median(spu)) if spu else None), (float(np.median(lev)) if lev else None)
@@ -158,7 +191,8 @@ def speaker_stats(plan, q, y, sr, spk):
 
 def locate(words, dplan, rel, lang):
     """Span of the target turn in a draw: between the last word of the context turn before it and the first word of the one
-    after it (aligned on the whole draw), scored on the words inside -> (s, e, found, added, lo, hi) or None."""
+    after it (aligned on the whole draw; 0.4 s beyond the target's own words when that neighbour is not heard), scored on the
+    words inside -> (s, e, found, added, lo, hi) or None."""
     from .scoring import alignment_words, text_rates
 
     hyp, times = alignment_words(words, lang)
@@ -171,8 +205,11 @@ def locate(words, dplan, rel, lang):
     for a, b, n in difflib.SequenceMatcher(None, ref, hyp, autojunk=False).get_matching_blocks():
         for j in range(n):
             hits.setdefault(owner[a + j], []).append(times[b + j])
-    lo = max(e for _, e in hits[rel - 1]) if hits.get(rel - 1) else 0.0
-    hi = min(s for s, _ in hits[rel + 1]) if hits.get(rel + 1) else None
+    own = hits.get(rel, [])
+    lo = max(e for _, e in hits[rel - 1]) if hits.get(rel - 1) else min(s for s, _ in own) - 0.4 if rel > 0 and own else 0.0
+    last = rel + 1 >= len(dplan["turns"])
+    hi = min(s for s, _ in hits[rel + 1]) if hits.get(rel + 1) else max(e for _, e in own) + 0.4 if not last and own else None
+    lo = max(0.0, lo)
     span = [(w, s, e) for w, s, e in words if s >= lo - 0.05 and (hi is None or e <= hi + 0.05)]
     if not span:
         return None
@@ -180,7 +217,7 @@ def locate(words, dplan, rel, lang):
     return span[0][1], span[-1][2], round(1 - miss, 2), add, lo, hi
 
 
-def score(checker, f, plan, k, t, job, cen, refs):
+def score(checker, f, plan, k, t, job, cen, refs, stats):
     """Best gated draw for turn t -> (draw report list, best or None); best = (piece audio, sr, info)."""
     import soundfile as sf
 
@@ -191,9 +228,8 @@ def score(checker, f, plan, k, t, job, cen, refs):
     a, _ = job["ctx"]
     rel = t - a
     units = max(1, len(check_tokens(plan["turns"][t]["text"], lang)))
-    q = read_json(f.chunk(k, "check.json"))
-    yo, sro = sf.read(str(f.chunk(k)), dtype="float32")
-    spu, lev = speaker_stats(plan, q, yo, sro, spk)
+    sro = sf.info(str(f.chunk(k))).samplerate
+    spu, lev = stats(spk)
     strict = job["voice"]
     report, best = [], None
     for d in sorted(jobs_dir(f, key(plan["chunks"][k])).glob(f"t{t}/d*")):
@@ -227,7 +263,7 @@ def score(checker, f, plan, k, t, job, cen, refs):
         gap = max([b2 - a2 for a2, b2 in quiet_spans(frames_db(y[int(s * sr):int(e * sr)], sr) < floor, 0.0)] + [0.0])
         if gap > 1.2:
             bad.append(f"silence {gap:.1f} s")
-        n_in, q1 = cut_between(y, sr, lo if rel > 0 else 0.0, s) if s > 0.05 else (0.0, True)
+        n_in, q1 = cut_between(y, sr, lo, s) if rel > 0 else (0.0, True)
         n_out, q2 = cut_between(y, sr, e, hi if hi is not None else len(y) / sr)
         if not (q1 and q2):
             bad.append("no quiet point to cut at")
@@ -238,7 +274,7 @@ def score(checker, f, plan, k, t, job, cen, refs):
             if sr != sro:
                 import librosa
                 piece = librosa.resample(piece, orig_sr=sr, target_sr=sro)
-            gain = float(np.clip(10 ** ((lev - level(y[int(s * sr):int(e * sr)], sr)) / 20), 0.25, 4.0)) if lev is not None else 1.0
+            gain = float(np.clip(10 ** ((lev - level(y[int(s * sr):int(e * sr)], sr)) / 20), 0.1, 4.0)) if lev is not None else 1.0
             best = (rank, piece * gain, {"draw": d.name, "gain_db": round(20 * np.log10(gain), 1)})
     return report, best
 
@@ -294,12 +330,13 @@ def apply(checker, folder, cen_of) -> None:
             continue
         k = names.index(jdir.name)
         cen, refs = cen_of(f, plan)
+        stats = functools.lru_cache(None)(lambda spk: speaker_stats(f, plan, verdict, spk))
         y, sr = sf.read(str(f.chunk(k)), dtype="float32")
         y = y.mean(1) if y.ndim > 1 else y
         items, result = [], {"turns": {}}
         for tdir in sorted(jdir.glob("t*")):
             job = read_json(tdir / "job.json")
-            report, best = score(checker, f, plan, k, job["turn"], job, cen, refs)
+            report, best = score(checker, f, plan, k, job["turn"], job, cen, refs, stats)
             result["turns"][job["turn"]] = {"draws": report, **(best[2] if best else {})}
             if best:
                 items.append((*old_span(f, plan, k, job["turn"], y, sr), best[1]))

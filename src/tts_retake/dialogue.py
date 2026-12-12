@@ -9,7 +9,7 @@ import re
 import shutil
 from pathlib import Path
 
-from .language import check, units
+from .language import check, silent, units
 
 CHUNK_FILES = ("wav", "check.json", "emb.npy", "words.json", "attempts.json")
 
@@ -63,12 +63,14 @@ def pauses(turns, seed: str) -> list[float]:
 
 
 def chunk_turns(turns, gaps, max_words: int, min_words: int, cut_pause: float) -> list[list[int]]:
+    """Chunks of whole turns; a chunk never opens with a silent turn, since MOSS-TTSD then keeps that speaker's voice for the
+    next turn."""
     chunks, start, words = [], 0, 0
     for i, turn in enumerate(turns):
         words += units(turn["text"])
         last = i == len(turns) - 1
         following = 0 if last else units(turns[i + 1]["text"])
-        if last or words + following > max_words or (words >= min_words and gaps[i] >= cut_pause):
+        if last or (not silent(turns[i + 1]["text"]) and (words + following > max_words or (words >= min_words and gaps[i] >= cut_pause))):
             chunks.append([start, i + 1])
             start, words = i + 1, 0
     return chunks
@@ -137,7 +139,8 @@ class Folder:
             return False
         words = [units(t["text"]) for t in plan["turns"][a:b]]
         sums = [sum(words[:i]) for i in range(1, len(words))]
-        cut = a + 1 + min(range(len(sums)), key=lambda i: abs(sums[i] - sum(words) / 2))
+        cuts = [i for i in range(len(sums)) if not silent(plan["turns"][a + 1 + i]["text"])] or list(range(len(sums)))
+        cut = a + 1 + min(cuts, key=lambda i: abs(sums[i] - sum(words) / 2))
         for j in range(len(plan["chunks"]) - 1, k, -1):
             for kind in CHUNK_FILES:
                 if self.chunk(j, kind).exists():

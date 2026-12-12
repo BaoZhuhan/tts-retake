@@ -9,7 +9,8 @@ every chunk is checked automatically, and only the chunks that fail are synthesi
   language so spelling-only differences do not count: Korean by syllable, Japanese on kana readings, Chinese on toneless pinyin, spoken
   numbers as digits, fillers dropped, drug and brand names matched by spelling similarity.
 - **Repair**, smallest fix first: when a chunk's problems sit in a few turns, only those turns are synthesized again (with their neighbours
-  as context, several draws), and the best draw is spliced in at quiet points. Otherwise a failed chunk is retaken up to 6 times and split
+  as context, several draws; Japanese in kana, against kanji misreads), and the best draw is spliced in at quiet points. A turn after
+  a silent turn ('...') is redone without it, and no chunk opens with one: MOSS-TTSD keeps the silent speaker's voice for the next turn. Otherwise a failed chunk is retaken up to 6 times and split
   in two after 2 retakes; a suspect chunk gets one more take. Every retake or splice is kept only if it is strictly better (lower status,
   rate closer to the band, fewer word errors, and neither missing nor added words up); chunks that never pass are listed for human review.
 - **Scheduler**: a small HTTP daemon hands out work, so workers on any machine claim tasks without shared-file locks. The pool grows and

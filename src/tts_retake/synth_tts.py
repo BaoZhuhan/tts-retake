@@ -8,7 +8,7 @@ import time
 import numpy as np
 
 from .dialogue import Folder, write_json
-from .language import LANGS, units, wpm
+from .language import LANGS, speakable, units, wpm
 
 
 class SynthTTS:
@@ -108,7 +108,7 @@ class SynthTTS:
             size = len(batch) if slots else self.cfg["batch"]
             for s in range(0, len(batch), size):
                 part = batch[s:s + size]
-                items = [(plan["turns"][i]["text"], plan["speakers"][plan["turns"][i]["speaker"]]["voice"], name, self.tokens(plan["turns"][i]["text"], lang))
+                items = [(speakable(plan["turns"][i]["text"]), plan["speakers"][plan["turns"][i]["speaker"]]["voice"], name, self.tokens(speakable(plan["turns"][i]["text"]), lang))
                          for i in part]
                 for i, audio in zip(part, self.generate(items)):
                     used[i] += 1

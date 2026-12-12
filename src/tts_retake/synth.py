@@ -8,7 +8,7 @@ import sys
 import time
 
 from .dialogue import Folder, write_json
-from .language import LANGS, units
+from .language import LANGS, speakable, units
 
 
 class Synth:
@@ -237,7 +237,7 @@ class Synth:
         for k in todo:
             a, b = plan["chunks"][k]
             turns = plan["turns"][a:b]
-            body = "".join(f"[S{1 if t['speaker'] == first else 2}] {t['text']} " for t in turns)
+            body = "".join(f"[S{1 if t['speaker'] == first else 2}] {speakable(t['text'])} " for t in turns)
             prefix, prompt = prompts[turns[0]["speaker"]]
             words = sum(units(t["text"]) for t in turns) * LANGS[plan.get("language", "en")][1]
             jobs.append((self.norm(self.merge(prefix + body)), prompt, words, codes))

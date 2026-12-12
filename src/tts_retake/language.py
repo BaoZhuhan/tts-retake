@@ -21,6 +21,20 @@ def units(text: str) -> int:
     return len(tokens(text))
 
 
+SPELLED = re.compile(r"(?<!\w)(?:[^\W\d_](?:\.\s?|-)){2,}[^\W\d_](?!\w)\.?")
+
+
+def silent(text: str) -> bool:
+    """A turn with no words ('...' alone): the script asks for a pause there."""
+    return not tokens(text)
+
+
+def speakable(text: str) -> str:
+    """Synthesis text: letter-by-letter spellings written 'C-A-R' or 'C.A.R.' become 'C. A. R.', which MOSS-TTSD spells
+    instead of reading as one word."""
+    return SPELLED.sub(lambda m: ". ".join(c for c in m.group(0) if c.isalpha()) + ".", text)
+
+
 def is_cjk(token: str) -> bool:
     return bool(re.fullmatch(f"[{CJK}]", token))
 

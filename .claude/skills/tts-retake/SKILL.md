@@ -63,6 +63,13 @@ what Whisper heard. Lessons from a seven-language run of 3,500 dialogues:
 - `possible drift` on a turn under 3 s is often an ECAPA borderline value; listen before redrawing. Whisper also mishears short
   replies in context (English "Ha" as "Huh", a lone Spanish "Sí" dropped), so a good fix can still score one word worse and is kept
   out by the strict rule: listen to those.
+- Silent turns ('...' alone) make MOSS-TTSD keep the silent speaker's voice for the next turn: 0.4% of turns, yet 24% of
+  single-turn voice swaps. tts-retake never opens a chunk with one and redoes such turns with the context starting at the target.
+  When writing scripts, prefer a `pause` on the previous turn over a silent turn.
+- Letter-by-letter spellings must be written 'C. A. R.' to be spelled (tts-retake rewrites 'C-A-R' for synthesis). Japanese
+  medical kanji are often misread (子宮 as こみや); turn redos synthesize Japanese in kana (install fugashi and unidic-lite).
+- Whisper on a whole chunk sometimes skips a sentence that is there: before redoing a "missing" turn by hand, transcribe the
+  turn's segment alone. Fillers (ähm, ええ, Mhm) have weak speaker embeddings and draw false drift flags.
 - A turn whose voice stays wrong across many draws points at the reference clip: give that speaker another voice of the same gender
   and age in the input, rerun the dialogue, and keep whichever version checks better.
 - If you edit chunk audio outside tts-retake (leveling, de-clicking, splicing), the chunk is checked again on the next run; never copy

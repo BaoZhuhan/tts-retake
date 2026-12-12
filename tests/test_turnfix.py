@@ -30,6 +30,15 @@ class TurnfixTest(unittest.TestCase):
         self.assertEqual(turnfix.context(turns, 1), (0, 3))
         self.assertEqual(turnfix.trim(turns[1]["text"], True, limit=5), "Second one is a bit longer than that.")
 
+    def test_context_starts_at_the_target_after_a_silent_turn_or_for_voice(self):
+        turns = [{"text": "Tell me more about it, please."}, {"text": "..."}, {"text": "Is it worse at night?"}, {"text": "Yes."}]
+        self.assertEqual(turnfix.context(turns, 2), (2, 4))
+        self.assertEqual(turnfix.context(turns, 3), (3, 4))
+        self.assertEqual(turnfix.context(turns[:1] + turns[2:], 1, voice=True), (1, 3))
+
+    def test_japanese_redo_text_is_kana(self):
+        self.assertEqual(turnfix.kana_text("子宮が痛い"), "しきゅうがいたい")
+
     def test_cut_is_in_the_pause(self):
         y = bursts([(0.0, 1.0), (1.6, 3.0)], 3.0)
         t, quiet = turnfix.cut_between(y, SR, 0.8, 1.8)
