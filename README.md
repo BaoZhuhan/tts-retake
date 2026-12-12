@@ -4,15 +4,19 @@ Quality-gated two-speaker dialogue synthesis with [MOSS-TTSD](https://github.com
 [MOSS-TTS](https://github.com/OpenMOSS/MOSS-TTS) 1.5. Long dialogues are synthesized in chunks;
 every chunk is checked automatically, and only the chunks that fail are synthesized again.
 
-- **Checks**: Whisper word alignment (missing or added words, dropped opening or ending, reference text read aloud), speaking rate,
-  sustained tones, long silences, and ECAPA speaker similarity for swapped or drifting voices.
-- **Repair**: a failed chunk is retaken up to 6 times and split in two after 2 retakes; a suspect chunk gets one more take that is kept only
-  if it passes; chunks that never pass are listed for human review.
+- **Checks**: Whisper word alignment (missing or added words, dropped opening or ending, a turn never spoken, reference text read aloud),
+  speaking rate, sustained tones, long silences, and ECAPA speaker similarity for swapped or drifting voices. Word errors are scored per
+  language so spelling-only differences do not count: Korean by syllable, Japanese on kana readings, Chinese on toneless pinyin, spoken
+  numbers as digits, fillers dropped, drug and brand names matched by spelling similarity.
+- **Repair**, smallest fix first: when a chunk's problems sit in a few turns, only those turns are synthesized again (with their neighbours
+  as context, several draws), and the best draw is spliced in at quiet points. Otherwise a failed chunk is retaken up to 6 times and split
+  in two after 2 retakes; a suspect chunk gets one more take. Every retake or splice is kept only if it is strictly better (lower status,
+  rate closer to the band, fewer word errors, and neither missing nor added words up); chunks that never pass are listed for human review.
 - **Scheduler**: a small HTTP daemon hands out work, so workers on any machine claim tasks without shared-file locks. The pool grows and
   shrinks with the remaining work and the measured speed of each task.
 - **Anywhere**: one machine with GPUs, a SLURM cluster, or workers started by hand. Where to run is one TOML file.
 
-English, Chinese, French, Spanish and German.
+English, Chinese, French, Spanish, German, Japanese and Korean.
 
 | Engine | `[synth]` in the job file |
 |---|---|
@@ -28,7 +32,7 @@ pip install -e .
 
 The controller needs Python 3.11 and nothing else. Synthesis needs an environment with MOSS-TTSD and the `clis/` folder of the
 [MOSS-TTS repository](https://github.com/OpenMOSS/MOSS-TTS); checks need `speechbrain`, `librosa`, `faster-whisper` (English default `asr = "fw:small.en"`, fast enough for CPU workers) and
-`openai-whisper`; `fw:` picks faster-whisper for any Whisper model (`fw5:` with beam 5), a bare name openai-whisper (GPU only: slower than real time on CPU). Other languages use `check.asr_multilingual`, one model for
+`openai-whisper`, plus `text2num`, `cn2an`, `pypinyin` and `pykakasi` for word scoring; `fw:` picks faster-whisper for any Whisper model (`fw5:` with beam 5), a bare name openai-whisper (GPU only: slower than real time on CPU). Other languages use `check.asr_multilingual`, one model for
 all or one per language (by default faster-whisper large-v3, beam 5 for zh, from a bake-off, so every language checks on CPU workers). Each can live in its own
 environment; the cluster file says which Python runs which step.
 
@@ -58,8 +62,8 @@ One dialogue per line of a JSONL file. Voice paths are relative to the file; `te
            {"speaker": "patient", "text": "Thanks. It's my knee again.", "pause": 1.2}]}
 ```
 
-`pause` (seconds after a turn) is optional. Higher `priority` dialogues go first. `language` is `en` (default), `zh`, `fr`, `es`
-or `de`; English is checked with `check.asr`, other languages with `check.asr_multilingual` (Whisper large-v3).
+`pause` (seconds after a turn) is optional. Higher `priority` dialogues go first. `language` is `en` (default), `zh`, `fr`, `es`,
+`de`, `ja` or `ko`; English is checked with `check.asr`, other languages with `check.asr_multilingual` (Whisper large-v3).
 
 ## Run
 
@@ -97,7 +101,10 @@ A preempted or cancelled worker hands its task back at once and is replaced; the
 failed workers of one kind in a row.
 
 All settings and their defaults are in [`src/tts_retake/config.py`](src/tts_retake/config.py). The defaults come from synthesizing and
-repairing 1,410 English clinical dialogues (about 11,000 chunks) for the SIMAX dataset.
+repairing 1,410 English clinical dialogues (about 11,000 chunks) for the SIMAX dataset; the per-language scoring and turn repair from
+3,500 clinical dialogues in seven languages (500 each), where the release scored 3.3% word or character error overall. Turn repair is
+set by `repair.turn_draws` (draws per turn, 0 turns it off), `turn_rounds` and `turn_max` (most turns per chunk); `repair.draws` gives
+chunks that still do not pass that many extra full retakes, each kept only if better.
 
 ## Benchmark the checks
 

@@ -48,9 +48,30 @@ often pessimistic, so a late estimate is not a reason to change partitions.
 3. Progress: `tts-retake status job.toml`. Worker logs are in `output/.run/logs/`, task errors in `output/.run/errors.log`.
 4. After a stop or crash, run the same command again; it continues from the files on disk.
 
+## 5. Read the results and fix what is left
+
+`output/<id>/verdict.json` names each chunk's problems and, in `turns_by_reason`, the turns behind them; `chunk_NNN.words.json` is
+what Whisper heard. Lessons from a seven-language run of 3,500 dialogues:
+
+- Read the transcript before redoing audio. Many word errors are spelling: numbers, drug names, kanji vs kana, Chinese homophones,
+  Korean spacing, spelled-out letters. Fix such cases in the scorer (`scoring.py`), and only with a rule that makes no chunk of the
+  whole run score worse: simulate it on every chunk first (adding "huh" as a filler failed that test).
+- Prefer the smallest fix: one turn before a chunk, a chunk before a dialogue. Every take is kept only if strictly better, so a fix
+  never trades one problem for another.
+- Speaking rate is in English-equivalent words per minute (`language.py` factors, measured on parallel text). Slow chunks of
+  dictation, spelled names or lists are content, not defects.
+- `possible drift` on a turn under 3 s is often an ECAPA borderline value; listen before redrawing. Whisper also mishears short
+  replies in context (English "Ha" as "Huh", a lone Spanish "Sí" dropped), so a good fix can still score one word worse and is kept
+  out by the strict rule: listen to those.
+- A turn whose voice stays wrong across many draws points at the reference clip: give that speaker another voice of the same gender
+  and age in the input, rerun the dialogue, and keep whichever version checks better.
+- If you edit chunk audio outside tts-retake (leveling, de-clicking, splicing), the chunk is checked again on the next run; never copy
+  old check files over. Cut at quiet points of the signal, not at Whisper word times (off by 0.2-0.5 s), and never leave digital
+  silence inside a chunk: Whisper invents words on it.
+
 ## Notes
 
-- English only. Two speakers per dialogue.
+- Seven languages (en, zh, fr, es, de, ja, ko). Two speakers per dialogue.
 - `output/report.jsonl` lists every dialogue; `review` means some chunk never passed and should be listened to.
 - Thresholds were tuned on English clinical dialogues. For a new kind of material, run a small batch first and listen to a few `pass` and
   `fail` chunks before trusting them.

@@ -13,7 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 synth = ["torch", "torchaudio", "transformers", "soundfile", "numpy"]
-check = ["torch", "faster-whisper", "openai-whisper", "speechbrain", "librosa", "soundfile", "numpy"]
+check = ["torch", "faster-whisper", "openai-whisper", "speechbrain", "librosa", "soundfile", "numpy", "text2num", "cn2an", "pypinyin", "pykakasi"]
 
 [project.scripts]
 tts-retake = "tts_retake.cli:main"

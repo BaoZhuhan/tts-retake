@@ -1,4 +1,6 @@
-"""Automatic checks of synthesized chunks: ASR fidelity (Whisper, on faster-whisper or openai-whisper), speaking rate, reference leak, tones, silences and ECAPA speaker similarity."""
+"""Automatic checks of synthesized chunks: ASR fidelity (Whisper, on faster-whisper or openai-whisper) scored per language
+(scoring.py), speaking rate, reference leak, tones, silences and ECAPA speaker similarity. judge() also names the turns behind
+each turn-level problem, which turnfix.py repairs one turn at a time."""
 from __future__ import annotations
 
 import difflib
@@ -9,10 +11,12 @@ from pathlib import Path
 
 import numpy as np
 
+from . import turnfix
 from .dialogue import Folder, read_json, write_json
 from .language import LANGS, is_cjk, tokens, wpm
+from .scoring import alignment_words, check_tokens, merge_clitics, text_rates
 
-VERSION = 4
+VERSION = 5
 
 def f0_of(y):
     import librosa
@@ -70,20 +74,31 @@ def judge(plan, checks, embeddings, refs, th) -> dict:
            for s in (a, b)}
     chunks, allflags = [], []
     for k, q in enumerate(checks):
-        m, fail, suspect = q["metrics"], [], []
+        m, fail, suspect, where = q["metrics"], [], [], {}
+        rows = q["turns"]
+        low = [r["turn"] for r in rows if r["words"] >= 2 and r["found"] < 0.7]
         for name, value in (("missing", m["missing"]), ("added", m["added"])):
+            reason = f"{name} words {value:.0%}"
             if value > th[f"{name}_fail"]:
-                fail.append(f"{name} words {value:.0%}")
+                fail.append(reason)
             elif value > th[f"{name}_suspect"]:
-                suspect.append(f"{name} words {value:.0%}")
+                suspect.append(reason)
+            if name == "missing" and value > th["missing_suspect"] and low:
+                where[reason] = low
         fail += [x for x, bad in (("opening dropped", m["opening_dropped"]), ("ending dropped", m["ending_dropped"])) if bad]
-        if len(m["leak"]) >= 2:
+        for before, row, after in zip(rows, rows[1:], rows[2:]):
+            if row["words"] >= 6 and row["found"] == 0 and min(before["found"], after["found"]) >= 0.8:
+                reason = f"unaligned turn {row['turn']}"
+                fail.append(reason)
+                where[reason] = [row["turn"]]
+        if len(m["leak"]) >= (4 if plan.get("language") in ("ja", "zh") else 2):
             fail.append("reference text spoken: " + " ".join(m["leak"][:5]))
         if m.get("lead_speech_s", 0) > th["lead_speech_fail"]:
             fail.append(f"unmatched speech before the script: {m['lead_speech_s']:.0f} s")
-        if not th["wpm_fail"][0] <= m["wpm"] <= th["wpm_fail"][1]:
+        timed = m.get("words", th["wpm_min_words"]) >= th["wpm_min_words"]
+        if timed and not th["wpm_fail"][0] <= m["wpm"] <= th["wpm_fail"][1]:
             fail.append(f"speaking rate {m['wpm']:.0f} wpm")
-        elif not th["wpm_suspect"][0] <= m["wpm"] <= th["wpm_suspect"][1]:
+        elif timed and not th["wpm_suspect"][0] <= m["wpm"] <= th["wpm_suspect"][1]:
             suspect.append(f"speaking rate {m['wpm']:.0f} wpm")
         if m["tone_runs"]:
             fail.append(f"sustained tone at {m['tone_runs'][0][0]} s")
@@ -106,22 +121,53 @@ def judge(plan, checks, embeddings, refs, th) -> dict:
         sure = len(run) >= 2 and np.median([f["other_ref"] - f["own_ref"] for f in run]) >= th["swap_ref_margin"]
         if sure or len(run) >= (th["swap_run_cross_gender"] if cross else th["swap_run_same_gender"]):
             agree = sum(f["wrong_pitch"] for f in run) >= len(run) / 2
-            (fail if agree or sure or not cross else suspect).append(f"voice swap turns {run[0]['turn']}-{run[-1]['turn']}")
+            reason = f"voice swap turns {run[0]['turn']}-{run[-1]['turn']}"
+            (fail if agree or sure or not cross else suspect).append(reason)
+            where[reason] = [f["turn"] for f in run]
         elif len(run) >= 2:
-            suspect.append(f"swap-like turns {run[0]['turn']}-{run[-1]['turn']}")
+            reason = f"swap-like turns {run[0]['turn']}-{run[-1]['turn']}"
+            suspect.append(reason)
+            where[reason] = [f["turn"] for f in run]
+        covered = {t for ts in where.values() for t in ts}
+        single = [f["turn"] for f in flags if f["turn"] not in covered and f["seconds"] >= th["swap_single_min_s"]
+                  and f["other"] - f["own"] >= th["swap_single_margin"] and f["other_ref"] - f["own_ref"] >= th["swap_single_ref_margin"]]
+        if single:
+            reason = "voice swap turn " + ",".join(map(str, single[:6]))
+            fail.append(reason)
+            where[reason] = single
         drift = [f for f in flags if f["drift"]]
         hard = [f for f in drift if f["seconds"] >= 2 and (f["own"] < th["drift_hard"] or f["wrong_pitch"])]
-        if hard:
-            fail.append("voice drift turns " + ",".join(str(f["turn"]) for f in hard[:6]))
-        elif drift:
-            suspect.append("possible drift turns " + ",".join(str(f["turn"]) for f in drift[:6]))
-        chunks.append({"k": k, "turns": plan["chunks"][k], "fail": fail, "suspect": suspect, "speaker": flags})
+        if drift:
+            reason = ("voice drift turns " if hard else "possible drift turns ") + ",".join(str(f["turn"]) for f in (hard or drift)[:6])
+            (fail if hard else suspect).append(reason)
+            where[reason] = [f["turn"] for f in (hard or drift)]
+        chunks.append({"k": k, "turns": plan["chunks"][k], "fail": fail, "suspect": suspect, "wpm": m["wpm"], "speaker": flags,
+                       "turns_by_reason": where})
     for k, c in enumerate(chunks):
         changed = voice_change(allflags[k], [f for j, fl in enumerate(allflags) if j != k for f in fl], th)
         if changed:
-            c["fail"].append("voice change turns " + ",".join(str(f["turn"]) for f in changed[:6]))
+            reason = "voice change turns " + ",".join(str(f["turn"]) for f in changed[:6])
+            c["fail"].append(reason)
+            c["turns_by_reason"][reason] = [f["turn"] for f in changed]
         c["status"] = "fail" if c["fail"] else "suspect" if c["suspect"] else "pass"
     return {"cross_gender": cross, "chunks": chunks}
+
+
+def quiet_runs(db):
+    """Lengths (20 ms frames) of the quiet runs of an RMS envelope in dB."""
+    runs, current = [0], 0
+    for quiet in db < max(-50, np.percentile(db, 95) - 45):
+        if not quiet and current:
+            runs.append(current)
+        current = current + 1 if quiet else 0
+    return runs + [current]
+
+
+def rate_seconds(seconds, runs, turns):
+    """Seconds for the speaking rate: a chunk with a scripted silent turn ('...' alone) does not count pauses beyond 1 s."""
+    if all(tokens(t["text"]) for t in turns):
+        return seconds
+    return seconds - sum(max(0.0, r * 320 / 16000 - 1.0) for r in runs)
 
 
 class Whisper:
@@ -200,15 +246,30 @@ class Checker:
         z = np.load(path)
         return z["emb"], float(z["f0"]) or None
 
-    def transcribe(self, f, k, y16, lang):
+    def asr_name(self, lang):
         multi = self.cfg["asr_multilingual"]
-        name = self.cfg["asr"] if lang == "en" else multi if isinstance(multi, str) else multi.get(lang, "fw:large-v3")
+        return self.cfg["asr"] if lang == "en" else multi if isinstance(multi, str) else multi.get(lang, "fw:large-v3")
+
+    def asr_for(self, lang):
+        name = self.asr_name(lang)
+        if name not in self.asrs:
+            self.asrs[name] = asr_model(name, self.device)
+        return self.asrs[name]
+
+    def centroids(self, f, plan):
+        """Per speaker: voice centroid over the dialogue's checked turns, and (reference embedding, f0)."""
+        refs = {s: self.reference(plan["speakers"][s]["voice"]) for s in plan["order"]}
+        have = [k for k in range(len(plan["chunks"])) if f.chunk(k, "check.json").exists() and f.chunk(k, "emb.npy").exists()]
+        rows = [(np.load(f.chunk(k, "emb.npy")), read_json(f.chunk(k, "check.json"))["turns"]) for k in have]
+        cen = {s: centroid([e[t["ei"]] for e, turns in rows for t in turns if "ei" in t and t["speaker"] == s], refs[s][0]) for s in plan["order"]}
+        return cen, refs
+
+    def transcribe(self, f, k, y16, lang):
+        name = self.asr_name(lang)
         cached = read_json(f.chunk(k, "words.json"))
         if cached and cached.get("sig") == f.sig(k) and cached.get("asr") == name:
             return cached["words"]
-        if name not in self.asrs:
-            self.asrs[name] = asr_model(name, self.device)
-        words = self.asrs[name].words(y16, lang)
+        words = self.asr_for(lang).words(y16, lang)
         write_json(f.chunk(k, "words.json"), {"sig": f.sig(k), "asr": name, "words": words})
         return words
 
@@ -221,30 +282,22 @@ class Checker:
         lo, hi = plan["chunks"][k]
         turns, lang = plan["turns"], plan.get("language", "en")
         y, sr, y16 = self.load16k(f.chunk(k))
-        hyp, times = [], []
-        words = []
-        for w, s, e in self.transcribe(f, k, y16, lang):
-            if words and w[:1] in "'’-":
-                words[-1] = [words[-1][0] + w, words[-1][1], e]
-            else:
-                words.append([w, s, e])
-        for w, s, e in words:
-            for t in tokens(w):
-                hyp.append(t)
-                times.append((s, e))
+        words = merge_clitics(self.transcribe(f, k, y16, lang))
+        hyp, times = alignment_words(words, lang)
         ref, owner = [], []
         for i in range(lo, hi):
-            for t in tokens(turns[i]["text"]):
-                ref.append(t)
-                owner.append(i)
+            line = alignment_words([(turns[i]["text"], None, None)], lang)[0]
+            ref += line
+            owner += [i] * len(line)
         sm = difflib.SequenceMatcher(None, ref, hyp, autojunk=False)
         found, matched = [None] * len(ref), set()
         for a, b, n in sm.get_matching_blocks():
             for j in range(n):
                 found[a + j] = times[b + j]
                 matched.add(b + j)
-        vocab = {t for turn in turns for t in tokens(turn["text"])}
-        leak_words = {t for s in plan["order"] for t in tokens(plan["speakers"][s]["text"]) if len(t) >= 5 or is_cjk(t)} - vocab
+        vocab = {t for turn in turns for t in check_tokens(turn["text"], lang)}
+        leak_words = {t for s in plan["order"] for t in check_tokens(plan["speakers"][s]["text"], lang)
+                      if len(t) >= 5 or is_cjk(t) or lang == "ko"} - vocab
         leaked = [j for j in range(len(hyp)) if j not in matched and hyp[j] in leak_words]
         blocks = [(a, b) for a, b, n in sm.get_matching_blocks() if n >= 4]
         if leaked and not trimmed and blocks and blocks[0][0] <= 3 and max(leaked) < blocks[0][1]:
@@ -279,17 +332,15 @@ class Checker:
         start = max(0.0, times[blocks[0][1]][0] - 0.25) if blocks else 0.0
         expected = blocks[0][0] * LANGS[lang][1] * 0.4 if blocks else 0.0
         lead = max(0.0, float((db[:int(start * 50)] > np.percentile(db, 95) - 30).sum() * 0.02) - expected)
-        longest = current = 0
-        for quiet in db < max(-50, np.percentile(db, 95) - 45):
-            current = current + 1 if quiet else 0
-            longest = max(longest, current)
+        quiet = quiet_runs(db)
+        rate_s = rate_seconds(seconds, quiet, turns[lo:hi])
         spoken = [r for r in rows if r["words"] >= 3]
-        metrics = {"seconds": round(seconds, 2), "words": len(ref),
-                   "missing": round(1 - sum(x is not None for x in found) / max(1, len(ref)), 3),
-                   "added": round(1 - len(matched) / max(1, len(hyp)), 3), "wpm": round(wpm(len(ref), seconds, lang), 1),
+        missing, added = text_rates(" ".join(t["text"] for t in turns[lo:hi]), " ".join(w[0] for w in words), lang)
+        metrics = {"seconds": round(seconds, 2), "rate_s": round(rate_s, 2), "words": len(ref), "missing": missing, "added": added,
+                   "wpm": round(wpm(sum(len(tokens(t["text"])) for t in turns[lo:hi]), rate_s, lang), 1),
                    "leak": sorted({hyp[j] for j in leaked}), "trimmed_s": trimmed,
                    "tone_runs": [[round(a, 1), round(b, 1)] for a, b in (runs(sustained_windows(y, sr)) if len(y) > 3 * sr else [])],
-                   "longest_silence_s": round(longest * 320 / 16000, 2),
+                   "longest_silence_s": round(max(quiet) * 320 / 16000, 2),
                    "lead_speech_s": round(lead, 2),
                    "opening_dropped": bool(spoken) and all(r["found"] < 0.3 for r in spoken[:2]),
                    "ending_dropped": bool(spoken) and all(r["found"] < 0.3 for r in spoken[-2:])}
@@ -298,6 +349,7 @@ class Checker:
 
     def run(self, folder) -> dict:
         f = Folder(folder)
+        turnfix.apply(self, folder, self.centroids)
         plan = f.plan
         n = len(plan["chunks"])
         refs = {s: self.reference(plan["speakers"][s]["voice"]) for s in plan["order"]}

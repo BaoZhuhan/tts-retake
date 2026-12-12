@@ -1,0 +1,55 @@
+"""Turn repair helpers: which turns to redo, where to cut, how a draw is spliced in."""
+import unittest
+
+import numpy as np
+
+from tts_retake import turnfix
+
+RP = {"turn_max": 3}
+SR = 16000
+
+
+def bursts(spans, seconds):
+    y = np.zeros(int(seconds * SR), dtype=np.float32)
+    for a, b in spans:
+        t = np.arange(int(a * SR), int(b * SR))
+        y[t] = 0.3 * np.sin(2 * np.pi * 220 * t / SR)
+    return y
+
+
+class TurnfixTest(unittest.TestCase):
+    def test_targets_need_every_reason_tied_to_turns(self):
+        c = {"fail": ["unaligned turn 4"], "suspect": ["possible drift turns 7"], "turns_by_reason": {"unaligned turn 4": [4], "possible drift turns 7": [7]}}
+        self.assertEqual(turnfix.targets(c, RP), [4, 7])
+        self.assertEqual(turnfix.targets({**c, "fail": c["fail"] + ["added words 20%"]}, RP), [])
+        self.assertEqual(turnfix.targets({**c, "turns_by_reason": {"unaligned turn 4": [1, 2, 3, 4], "possible drift turns 7": [7]}}, RP), [])
+
+    def test_context_and_trim(self):
+        turns = [{"text": "Okay."}, {"text": "First sentence here. Second one is a bit longer than that."}, {"text": "Target."}, {"text": "After."}]
+        self.assertEqual(turnfix.context(turns, 2), (1, 4))
+        self.assertEqual(turnfix.context(turns, 1), (0, 3))
+        self.assertEqual(turnfix.trim(turns[1]["text"], True, limit=5), "Second one is a bit longer than that.")
+
+    def test_cut_is_in_the_pause(self):
+        y = bursts([(0.0, 1.0), (1.6, 3.0)], 3.0)
+        t, quiet = turnfix.cut_between(y, SR, 0.8, 1.8)
+        self.assertTrue(quiet)
+        self.assertTrue(1.0 < t < 1.6)
+
+    def test_splice_replaces_only_the_span(self):
+        y = bursts([(0.0, 1.0), (1.5, 2.5), (3.0, 4.0)], 4.0)
+        piece = np.concatenate([np.zeros(800, np.float32), bursts([(0.0, 0.5)], 0.5), np.zeros(800, np.float32)])
+        out, n = turnfix.splice(y, SR, [(1.25, 2.75, piece)])
+        self.assertEqual(n, 1)
+        self.assertAlmostEqual(len(out) / SR, 4.0 - 1.5 + 0.5, places=2)
+        np.testing.assert_array_equal(out[:int(1.2 * SR)], y[:int(1.2 * SR)])
+        np.testing.assert_array_equal(out[-int(1.2 * SR):], y[-int(1.2 * SR):])
+
+    def test_overlapping_splices_keep_the_later_one(self):
+        y = bursts([(0.0, 4.0)], 4.0)
+        piece = bursts([(0.0, 0.3)], 0.3)
+        self.assertEqual(turnfix.splice(y, SR, [(1.0, 2.0, piece), (1.5, 3.0, piece)])[1], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

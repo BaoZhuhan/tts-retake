@@ -3,15 +3,39 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import time
 from pathlib import Path
 
-from . import backends
+from . import backends, turnfix
 from .daemon import Board, Daemon
 from .dialogue import Folder, key, load_dialogues, read_json, write_json
 
 FINAL = ("done", "review", "error")
+
+
+def rate_off(c, th) -> float:
+    lo, hi = th["wpm_suspect"]
+    w = c.get("wpm", lo)
+    return max(lo - w, w - hi, 0.0)
+
+
+def better(new, new_q, old, old_q, th) -> bool:
+    """Strict Pareto keep rule for a retake: lower (status rank, distance outside the speaking-rate band, missing + added) and
+    neither missing nor added words up, so no retake trades one problem for another."""
+    rank = {"fail": 2, "suspect": 1}
+    err = lambda q: q["metrics"]["missing"] + q["metrics"]["added"]
+    return ((rank.get(new["status"], 0), rate_off(new, th), err(new_q)) < (rank.get(old["status"], 0), rate_off(old, th), err(old_q))
+            and all(new_q["metrics"][m] <= old_q["metrics"][m] + 0.001 for m in ("missing", "added")))
+
+
+def reindex(held, k):
+    """A split of an earlier chunk shifts chunk numbers while a take is held: rename the held files to the current index."""
+    for p in held.glob("chunk_*.*"):
+        name = f"chunk_{k:03d}.{p.name.split('.', 1)[1]}"
+        if p.name != name:
+            os.replace(p, held / name)
 
 
 class Controller:
@@ -44,8 +68,11 @@ class Controller:
         if any(f.sig(k) is None for k in range(n)):
             self.board.put(did, "synth", priority)
             return "synth"
+        if turnfix.pending(f.dir):
+            self.board.put(did, "synth", priority)
+            return "synth"
         verdict = read_json(f.path("verdict.json"))
-        if not verdict or verdict.get("sig") != [f.sig(k) for k in range(n)]:
+        if not verdict or verdict.get("sig") != [f.sig(k) for k in range(n)] or turnfix.ready(f.dir):
             self.board.put(did, "check", priority)
             return "check"
         if self.repair(f, plan, verdict, state):
@@ -53,18 +80,38 @@ class Controller:
         return "review" if state["parked"] else "done"
 
     def repair(self, f, plan, verdict, state) -> bool:
-        rp, changed = self.cfg["repair"], False
+        """Retake policy. A held old take (suspect retry, extra draw or turn splice) is restored unless the new one is better();
+        a chunk whose problems sit in a few turns first gets those turns repaired (turnfix); fails are redone, split after
+        split_after redos and parked after max_redos; suspect chunks get one retry, and with repair.draws any chunk still not
+        passing (parked fails included) is drawn again up to that many times."""
+        rp, th, changed = self.cfg["repair"], self.cfg["check"], False
+        names = [key(c) for c in plan["chunks"]]
+        turnfix.clear(f, [j.name for j in (f.path("turnfix").iterdir() if f.path("turnfix").exists() else []) if j.name not in names])
         for c in verdict["chunks"]:
-            k, name = c["k"], key(plan["chunks"][c["k"]])
+            k, name = c["k"], names[c["k"]]
             held = f.path("previous") / name
             if held.exists():
-                if c["status"] == "pass":
+                reindex(held, k)
+                old, old_q, new_q = read_json(held / "verdict_chunk.json"), read_json(held / f"chunk_{k:03d}.check.json"), read_json(f.chunk(k, "check.json"))
+                if better(c, new_q, old, old_q, th) if old and old_q and new_q else c["status"] == "pass":
                     shutil.rmtree(held)
                 else:
                     f.restore(k, held)
                     changed = True
+                turnfix.clear(f, [name])
                 continue
+            if f.path("turnfix").joinpath(name).exists():
+                if not turnfix.settled(f, name):
+                    continue
+                turnfix.clear(f, [name])
+            if c["status"] != "pass" and turnfix.start(f, plan, c, state, rp):
+                changed = True
+                continue
+            draw = c["status"] != "pass" and state.setdefault("draws", {}).get(name, 0) < rp["draws"]
             if name in state["parked"]:
+                if c["status"] == "fail" and draw:
+                    self.hold(f, k, c, held, state, name)
+                    changed = True
                 continue
             if c["status"] == "fail":
                 redos = state["redos"].get(name, 0)
@@ -82,9 +129,19 @@ class Controller:
             elif c["status"] == "suspect" and rp["retry_suspect"] and name not in state["tried"]:
                 state["tried"].append(name)
                 f.drop(k, keep=held)
+                write_json(held / "verdict_chunk.json", c)
+                changed = True
+            elif draw:
+                self.hold(f, k, c, held, state, name)
                 changed = True
         f.save_state(state)
         return changed
+
+    @staticmethod
+    def hold(f, k, c, held, state, name):
+        state["draws"][name] = state["draws"].get(name, 0) + 1
+        f.drop(k, keep=held)
+        write_json(held / "verdict_chunk.json", c)
 
     def demand(self) -> dict:
         """Workers wanted: GPUs for the synthesis backlog within target_minutes; CPU check workers for the checks that running

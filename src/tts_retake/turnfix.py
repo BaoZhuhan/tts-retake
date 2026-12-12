@@ -1,0 +1,319 @@
+"""Turn repair: when a chunk's problems sit in a few turns, only those turns are synthesized again, each with its neighbours as
+context and in several draws. Every draw is transcribed and embedded, gated (words found, extra words, voice, speaking rate,
+pauses, quiet cut points) and the best one is spliced into the chunk between quiet points, level-matched. The old chunk is
+held, so the spliced chunk is checked like any retake and kept only if it is better (scheduler.better)."""
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import shutil
+from pathlib import Path
+
+import numpy as np
+
+from .dialogue import Folder, key, read_json, write_json
+from .language import tokens
+
+HOP = 0.02
+SENT = re.compile(r"(?<=[.!?。！？…])\s*")
+VOICE = ("voice", "swap", "drift")
+
+
+def targets(c, rp) -> list[int]:
+    """Turns behind every fail/suspect reason of a verdict chunk; [] when a reason is not tied to turns or there are too many."""
+    where = c.get("turns_by_reason", {})
+    reasons = c["fail"] + c["suspect"]
+    if not reasons or any(r not in where for r in reasons):
+        return []
+    turns = sorted({t for r in reasons for t in where[r]})
+    return turns if len(turns) <= rp["turn_max"] else []
+
+
+def trim(text, keep_end, limit=20):
+    """Context turn text: whole sentences from the end (turn before) or the start (turn after), up to about limit tokens."""
+    parts = [x for x in SENT.split(text) if x.strip()]
+    out = []
+    for x in (reversed(parts) if keep_end else parts):
+        if out and sum(len(tokens(y)) for y in out) + len(tokens(x)) > limit:
+            break
+        out.append(x)
+    return " ".join(reversed(out) if keep_end else out)
+
+
+def context(turns, t):
+    """[a, b): one turn before the target (two if that one is short) and one after."""
+    a = max(0, t - 1)
+    if a > 0 and len(tokens(turns[a]["text"])) < 4:
+        a -= 1
+    return a, min(len(turns), t + 2)
+
+
+def jobs_dir(f, name=None) -> Path:
+    return f.path("turnfix") / name if name else f.path("turnfix")
+
+
+def start(f, plan, c, state, rp) -> bool:
+    """Write the draw folders for a chunk's problem turns, once per chunk up to repair.turn_rounds."""
+    name = key(plan["chunks"][c["k"]])
+    done = state.setdefault("turnfix", {})
+    turns = targets(c, rp)
+    if not turns or not rp["turn_draws"] or done.get(name, 0) >= rp["turn_rounds"] or jobs_dir(f, name).exists():
+        return False
+    done[name] = done.get(name, 0) + 1
+    voice = any(w in r for r in c["fail"] + c["suspect"] for w in VOICE)
+    for t in turns:
+        a, b = context(plan["turns"], t)
+        ctx = [dict(x, text=trim(x["text"], i < t - a)) if i != t - a else dict(x) for i, x in enumerate(plan["turns"][a:b])]
+        sub = {k: plan[k] for k in ("id", "language", "speakers", "order") if k in plan}
+        sub.update(turns=ctx, pauses=plan["pauses"][a:b], chunks=[[0, b - a]])
+        for j in range(rp["turn_draws"]):
+            d = jobs_dir(f, name) / f"t{t}" / f"d{j}"
+            d.mkdir(parents=True, exist_ok=True)
+            write_json(d / "plan.json", sub)
+        write_json(jobs_dir(f, name) / f"t{t}" / "job.json", {"turn": t, "ctx": [a, b], "voice": voice})
+    return True
+
+
+def draws(folder) -> list[Path]:
+    return sorted(Path(folder).glob("turnfix/*/t*/d*"))
+
+
+def pending(folder) -> list[str]:
+    """Draw folders still to synthesize."""
+    return [str(d) for d in draws(folder) if not (d / "chunk_000.wav").exists()]
+
+
+def ready(folder) -> list[Path]:
+    """Turn-fix jobs whose draws are all synthesized and not yet spliced."""
+    root = Path(folder) / "turnfix"
+    return [j for j in sorted(root.iterdir()) if not (j / "result.json").exists()
+            and all((d / "chunk_000.wav").exists() for d in j.glob("t*/d*"))] if root.exists() else []
+
+
+def settled(f, name) -> bool:
+    return (jobs_dir(f, name) / "result.json").exists()
+
+
+def clear(f, names=None) -> None:
+    root = jobs_dir(f)
+    for j in (root.iterdir() if root.exists() else []):
+        if names is None or j.name in names:
+            shutil.rmtree(j, ignore_errors=True)
+
+
+def frames_db(y, sr):
+    """dB of 40 ms windows every 20 ms."""
+    h = int(sr * HOP)
+    n = len(y) // h
+    p = (y[:n * h].reshape(n, h) ** 2).mean(1)
+    p = (p + np.concatenate([p[1:], p[-1:]])) / 2 if n else p
+    return 10 * np.log10(p + 1e-12)
+
+
+def quiet_spans(q, min_s):
+    out, s = [], None
+    for i, v in enumerate(np.append(q, False)):
+        if v and s is None:
+            s = i
+        elif not v and s is not None:
+            if (i - s) * HOP >= min_s:
+                out.append((s * HOP, i * HOP))
+            s = None
+    return out
+
+
+def cut_between(y, sr, a, b):
+    """(cut time, quiet) in [a, b]: middle of the longest quiet run, else the quietest frame. Whisper's word edges are off by
+    0.2-0.5 s, so cuts follow the signal, never the transcript times alone."""
+    if b <= a:
+        return (a + b) / 2, False
+    db = frames_db(y, sr)
+    floor = max(-50, np.percentile(db, 95) - 45)
+    seg = db[int(a / HOP):max(int(a / HOP) + 1, int(b / HOP))]
+    if not len(seg):
+        return (a + b) / 2, False
+    runs = quiet_spans(seg < floor, 0.06)
+    if runs:
+        s, e = max(runs, key=lambda r: r[1] - r[0])
+        return a + (s + e) / 2, True
+    return a + int(np.argmin(seg)) * HOP + HOP / 2, bool(seg.min() < np.percentile(db, 95) - 30)
+
+
+def level(y, sr):
+    return float(np.percentile(frames_db(y, sr), 75))
+
+
+def speaker_stats(plan, q, y, sr, spk):
+    """Median seconds per scoring unit and 75th-percentile level of this speaker's well-aligned turns in the chunk."""
+    from .scoring import check_tokens
+
+    spu, lev = [], []
+    for r in q["turns"]:
+        if r["speaker"] == spk and "s" in r and r["found"] >= 0.8 and r["words"] >= 5:
+            spu.append((r["e"] - r["s"]) / max(1, len(check_tokens(plan["turns"][r["turn"]]["text"], plan["language"]))))
+            lev.append(level(y[int(r["s"] * sr):int(r["e"] * sr)], sr))
+    return (float(np.median(spu)) if spu else None), (float(np.median(lev)) if lev else None)
+
+
+def locate(words, dplan, rel, lang):
+    """Span of the target turn in a draw: between the last word of the context turn before it and the first word of the one
+    after it (aligned on the whole draw), scored on the words inside -> (s, e, found, added, lo, hi) or None."""
+    from .scoring import alignment_words, text_rates
+
+    hyp, times = alignment_words(words, lang)
+    ref, owner = [], []
+    for i, x in enumerate(dplan["turns"]):
+        line = alignment_words([(x["text"], None, None)], lang)[0]
+        ref += line
+        owner += [i] * len(line)
+    hits = {}
+    for a, b, n in difflib.SequenceMatcher(None, ref, hyp, autojunk=False).get_matching_blocks():
+        for j in range(n):
+            hits.setdefault(owner[a + j], []).append(times[b + j])
+    lo = max(e for _, e in hits[rel - 1]) if hits.get(rel - 1) else 0.0
+    hi = min(s for s, _ in hits[rel + 1]) if hits.get(rel + 1) else None
+    span = [(w, s, e) for w, s, e in words if s >= lo - 0.05 and (hi is None or e <= hi + 0.05)]
+    if not span:
+        return None
+    miss, add = text_rates(dplan["turns"][rel]["text"], " ".join(w for w, _, _ in span), lang)
+    return span[0][1], span[-1][2], round(1 - miss, 2), add, lo, hi
+
+
+def score(checker, f, plan, k, t, job, cen, refs):
+    """Best gated draw for turn t -> (draw report list, best or None); best = (piece audio, sr, info)."""
+    import soundfile as sf
+
+    from .scoring import check_tokens, merge_clitics
+
+    lang, spk = plan["language"], plan["turns"][t]["speaker"]
+    rival = next(s for s in plan["order"] if s != spk)
+    a, _ = job["ctx"]
+    rel = t - a
+    units = max(1, len(check_tokens(plan["turns"][t]["text"], lang)))
+    q = read_json(f.chunk(k, "check.json"))
+    yo, sro = sf.read(str(f.chunk(k)), dtype="float32")
+    spu, lev = speaker_stats(plan, q, yo, sro, spk)
+    strict = job["voice"]
+    report, best = [], None
+    for d in sorted(jobs_dir(f, key(plan["chunks"][k])).glob(f"t{t}/d*")):
+        dplan = read_json(d / "plan.json")
+        y, sr, y16 = checker.load16k(d / "chunk_000.wav")
+        words = merge_clitics(checker.asr_for(lang).words(y16, lang))
+        hit = locate(words, dplan, rel, lang)
+        if hit is None:
+            report.append({"d": d.name, "ok": False, "why": ["target not found"]})
+            continue
+        s, e, found, add, lo, hi = hit
+        bad = []
+        if found < (0.9 if lang == "ja" else 0.85):
+            bad.append(f"found {found}")
+        if add * units > max(2, 0.15 * units):
+            bad.append(f"extra {add}")
+        seg = y16[int(s * 16000):int(min(e, s + 10) * 16000)]
+        own = other = None
+        if len(seg) >= 8000:
+            emb = checker.embed(seg)
+            own, other = round(float(emb @ cen[spk]), 3), round(float(emb @ cen[rival]), 3)
+            if own < (0.55 if strict else 0.45) or other > own - (0.1 if strict else 0.05):
+                bad.append(f"voice own {own} other {other}")
+        elif strict:
+            bad.append("too short to check the voice")
+        rr = (e - s) / (units * spu) if spu else 1.0
+        lo_r, hi_r = (0.6, 1.7) if units >= 6 else (0.4, 2.5)
+        if not lo_r <= rr <= hi_r:
+            bad.append(f"rate {rr:.2f}")
+        floor = max(-50, np.percentile(frames_db(y, sr), 95) - 45)
+        gap = max([b2 - a2 for a2, b2 in quiet_spans(frames_db(y[int(s * sr):int(e * sr)], sr) < floor, 0.0)] + [0.0])
+        if gap > 1.2:
+            bad.append(f"silence {gap:.1f} s")
+        n_in, q1 = cut_between(y, sr, lo if rel > 0 else 0.0, s) if s > 0.05 else (0.0, True)
+        n_out, q2 = cut_between(y, sr, e, hi if hi is not None else len(y) / sr)
+        if not (q1 and q2):
+            bad.append("no quiet point to cut at")
+        report.append({"d": d.name, "ok": not bad, "why": bad, "found": found, "own": own, "other": other, "rate": round(rr, 2)})
+        rank = (-found, -(own or 0), abs(np.log(max(rr, 1e-3))))
+        if not bad and (best is None or rank < best[0]):
+            piece = y[int(n_in * sr):int(n_out * sr)]
+            if sr != sro:
+                import librosa
+                piece = librosa.resample(piece, orig_sr=sr, target_sr=sro)
+            gain = float(np.clip(10 ** ((lev - level(y[int(s * sr):int(e * sr)], sr)) / 20), 0.25, 4.0)) if lev is not None else 1.0
+            best = (rank, piece * gain, {"draw": d.name, "gain_db": round(20 * np.log10(gain), 1)})
+    return report, best
+
+
+def old_span(f, plan, k, t, y, sr):
+    """(cut in, cut out) around turn t in the chunk, between its aligned neighbours; an unaligned turn takes the words heard
+    between them."""
+    lo, hi = plan["chunks"][k]
+    rows = {r["turn"]: r for r in read_json(f.chunk(k, "check.json"))["turns"]}
+    end = len(y) / sr
+    pe = max((r["e"] for r in rows.values() if r["turn"] < t and "e" in r), default=0.0)
+    ns = min((r["s"] for r in rows.values() if r["turn"] > t and "s" in r), default=end)
+    s, e = rows[t].get("s"), rows[t].get("e")
+    if s is None:
+        heard = [w for w in read_json(f.chunk(k, "words.json"), {}).get("words", []) if w[1] >= pe - 0.02 and w[2] <= ns + 0.02]
+        s, e = (heard[0][1], heard[-1][2]) if heard else ((pe + ns) / 2, (pe + ns) / 2)
+    o_in = cut_between(y, sr, pe, s)[0] if t > lo else 0.0
+    o_out = cut_between(y, sr, e, ns)[0] if t + 1 < hi else end
+    return o_in, o_out
+
+
+def splice(y, sr, items):
+    """Replace [(cut in, cut out, piece)] in y, last first so earlier times stay valid; 20 ms fades, digital silence trimmed."""
+    fade = int(0.02 * sr)
+    ramp = np.linspace(0, 1, fade, dtype=np.float32)
+    done, last = [], None
+    for o_in, o_out, piece in sorted(items, key=lambda x: -x[0]):
+        if last is not None and o_out > last:
+            continue
+        nz = np.flatnonzero(np.abs(piece) > 1e-6)
+        piece = piece[nz[0]:nz[-1] + 1].astype(np.float32) if len(nz) else piece.astype(np.float32)
+        if len(piece) > 2 * fade:
+            piece[:fade] *= ramp
+            piece[-fade:] *= ramp[::-1]
+        y = np.concatenate([y[:int(o_in * sr)], piece, y[int(o_out * sr):]])
+        done.append(o_in)
+        last = o_in
+    return y, len(done)
+
+
+def apply(checker, folder, cen_of) -> None:
+    """Score the draws of every ready job, splice the best gated draw of each turn into its chunk and hold the old chunk in
+    previous/<chunk> for scheduler.better; a job with no usable draw only gets its result.json."""
+    import soundfile as sf
+
+    f = Folder(folder)
+    plan = f.plan
+    names = [key(c) for c in plan["chunks"]]
+    verdict = read_json(f.path("verdict.json"), {})
+    for jdir in ready(folder):
+        if jdir.name not in names:
+            shutil.rmtree(jdir, ignore_errors=True)
+            continue
+        k = names.index(jdir.name)
+        cen, refs = cen_of(f, plan)
+        y, sr = sf.read(str(f.chunk(k)), dtype="float32")
+        y = y.mean(1) if y.ndim > 1 else y
+        items, result = [], {"turns": {}}
+        for tdir in sorted(jdir.glob("t*")):
+            job = read_json(tdir / "job.json")
+            report, best = score(checker, f, plan, k, job["turn"], job, cen, refs)
+            result["turns"][job["turn"]] = {"draws": report, **(best[2] if best else {})}
+            if best:
+                items.append((*old_span(f, plan, k, job["turn"], y, sr), best[1]))
+        y2, n = splice(y, sr, items)
+        result["spliced"] = n
+        if n:
+            held = f.path("previous") / jdir.name
+            old = next((c for c in verdict.get("chunks", []) if c["turns"] == plan["chunks"][k]), None)
+            f.drop(k, keep=held)
+            if old:
+                write_json(held / "verdict_chunk.json", old)
+            tmp = f.path(f".chunk_{k:03d}.fix.wav")
+            sf.write(str(tmp), y2, sr)
+            tmp.replace(f.chunk(k))
+        write_json(jdir / "result.json", result)
+        print(f"turnfix {f.dir.name} chunk {k}: {n} of {len(result['turns'])} turns spliced "
+              + json.dumps({t: r.get("draw") for t, r in result["turns"].items()}), flush=True)
