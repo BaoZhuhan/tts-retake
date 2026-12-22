@@ -71,6 +71,26 @@ def kana_text(text):
     return "".join(out)
 
 
+AR_LATIN = dict(zip("abcdefghijklmnopqrstuvwxyz", "إيه بي سي دي إي إف جي إتش آي جيه كيه إل إم إن أو بي كيو آر إس تي يو في دبليو إكس واي زد".split()))
+
+
+def ar_speech(text):
+    """Arabic synthesis variant: no diacritics or tatweel, numbers and Latin abbreviations written out (MOSS-TTSD garbles
+    digits such as 433); needs num2words, else numbers are kept."""
+    text = re.sub(r"[\u064b-\u0652\u0670\u0640]", "", text)
+    text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789."))
+    try:
+        from num2words import num2words
+
+        def say(m):
+            whole, _, frac = m.group(0).partition(".")
+            return f" {num2words(int(whole), lang='ar')}" + (f" فاصلة {num2words(int(frac), lang='ar')}" if frac else "") + " "
+        text = re.sub(r"\d+(?:\.\d+)?", say, text).replace(" و ", " و")
+    except ImportError:
+        pass
+    return re.sub(r"[A-Za-z]{2,5}(?![A-Za-z])", lambda m: " ".join(AR_LATIN[c] for c in m.group(0).lower()), text)
+
+
 def jobs_dir(f, name=None) -> Path:
     return f.path("turnfix") / name if name else f.path("turnfix")
 
@@ -90,10 +110,11 @@ def start(f, plan, c, state, rp) -> bool:
         ctx = [dict(x, text=trim(x["text"], i < t - a)) if i != t - a else target for i, x in enumerate(plan["turns"][a:b])]
         sub = {k: plan[k] for k in ("id", "language", "speakers", "order") if k in plan}
         sub.update(turns=ctx, pauses=plan["pauses"][a:b], chunks=[[0, b - a]])
+        alt = dict(sub, turns=[dict(x, text=ar_speech(x["text"])) for x in ctx]) if plan["language"] == "ar" else sub
         for j in range(rp["turn_draws"]):
             d = jobs_dir(f, name) / f"t{t}" / f"d{j}"
             d.mkdir(parents=True, exist_ok=True)
-            write_json(d / "plan.json", sub)
+            write_json(d / "plan.json", alt if j % 2 else sub)
         write_json(jobs_dir(f, name) / f"t{t}" / "job.json", {"turn": t, "ctx": [a, b], "voice": voice})
     return True
 
@@ -232,7 +253,7 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
     spu, lev = stats(spk)
     strict = job["voice"]
     report, best = [], None
-    for d in sorted(jobs_dir(f, key(plan["chunks"][k])).glob(f"t{t}/d*")):
+    for d in sorted(jobs_dir(f, key(plan["chunks"][k])).glob(f"{job.get('dir', f't{t}')}/d*")):
         dplan = read_json(d / "plan.json")
         y, sr, y16 = checker.load16k(d / "chunk_000.wav")
         words = merge_clitics(checker.asr_for(lang).words(y16, lang))
@@ -335,7 +356,7 @@ def apply(checker, folder, cen_of) -> None:
         y = y.mean(1) if y.ndim > 1 else y
         items, result = [], {"turns": {}}
         for tdir in sorted(jdir.glob("t*")):
-            job = read_json(tdir / "job.json")
+            job = dict(read_json(tdir / "job.json"), dir=tdir.name)
             report, best = score(checker, f, plan, k, job["turn"], job, cen, refs, stats)
             result["turns"][job["turn"]] = {"draws": report, **(best[2] if best else {})}
             if best:
