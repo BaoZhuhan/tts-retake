@@ -9,6 +9,7 @@ import functools
 import json
 import re
 import shutil
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +80,8 @@ def ar_speech(text):
     digits such as 433); needs num2words, else numbers are kept."""
     text = re.sub(r"[\u064b-\u0652\u0670\u0640]", "", text)
     text = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789."))
+    text = re.sub(r"(?i)\ba1c\b", "إيه ون سي", text)
+    text = re.sub(r"(?<!\d)911(?!\d)", " تسعة واحد واحد ", text)
     try:
         from num2words import num2words
 
@@ -280,6 +283,10 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
         lo_r, hi_r = (0.6, 1.7) if units >= 6 else (0.4, 2.5)
         if not lo_r <= rr <= hi_r:
             bad.append(f"rate {rr:.2f}")
+        if job.get("must"):  # numbers that have to be heard in the span (checker.numbers)
+            span = " ".join(w for w, a2, b2 in words if a2 >= lo - 0.05 and (hi is None or b2 <= hi + 0.05))
+            if Counter(job["must"]) - Counter(checker.numbers(span)):
+                bad.append("numbers")
         floor = max(-50, np.percentile(frames_db(y, sr), 95) - 45)
         gap = max([b2 - a2 for a2, b2 in quiet_spans(frames_db(y[int(s * sr):int(e * sr)], sr) < floor, 0.0)] + [0.0])
         if gap > 1.2:
