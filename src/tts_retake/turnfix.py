@@ -91,6 +91,7 @@ def ar_speech(text):
             tail = ["صفر"] * (len(frac) - len(rest)) + ([num2words(int(rest), lang="ar")] if rest else [])
             return f" {num2words(int(whole), lang='ar')}" + (f" فاصلة {' '.join(tail)}" if frac else "") + " "
         text = re.sub(r"\d+(?:\.\d+)?", say, text).replace(" و ", " و")
+        text = re.sub(r"(?<!\S)(و?ال)\s+(?=\S)", r"\1", text)  # the article left before a number joins its first word
     except ImportError:
         pass
     return re.sub(r"[A-Za-z]{2,5}(?![A-Za-z])", lambda m: " ".join(AR_LATIN[c] for c in m.group(0).lower()), text)
@@ -289,13 +290,14 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
                 bad.append(f"voice own {own} other {other}")
         elif strict:
             bad.append("too short to check the voice")
-        said = max(units, len(ar_speech(plan["turns"][t]["text"]).split())) if lang == "ar" else units  # digits are several words
+        said = max(units, len(re.findall(r"\w+", ar_speech(plan["turns"][t]["text"])))) if lang == "ar" else units  # digits are several words
         rr = (e - s) / (said * spu) if spu else 1.0
         lo_r, hi_r = (0.6, 1.7) if units >= 6 else (0.4, 2.5)
         if not lo_r <= rr <= hi_r:
             bad.append(f"rate {rr:.2f}")
-        # numbers that have to be heard by one of the recognisers (checker.numbers)
-        if job.get("must") and all(Counter(job["must"]) - Counter(checker.numbers(x)) for x in heard):
+        # every number has to be heard by at least one of the recognisers (checker.numbers)
+        said_by = [Counter(checker.numbers(x)) for x in heard] if job.get("must") else []
+        if job.get("must") and Counter(job["must"]) - functools.reduce(Counter.__or__, said_by):
             bad.append("numbers")
         floor = max(-50, np.percentile(frames_db(y, sr), 95) - 45)
         gap = max([b2 - a2 for a2, b2 in quiet_spans(frames_db(y[int(s * sr):int(e * sr)], sr) < floor, 0.0)] + [0.0])
