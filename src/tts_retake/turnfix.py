@@ -245,7 +245,7 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
     """Best gated draw for turn t -> (draw report list, best or None); best = (piece audio, sr, info)."""
     import soundfile as sf
 
-    from .scoring import check_tokens, merge_clitics
+    from .scoring import check_tokens, merge_clitics, text_rates
 
     lang, spk = plan["language"], plan["turns"][t]["speaker"]
     rival = next(s for s in plan["order"] if s != spk)
@@ -265,6 +265,14 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
             report.append({"d": d.name, "ok": False, "why": ["target not found"]})
             continue
         s, e, found, add, lo, hi = hit
+        span = " ".join(w for w, a2, b2 in words if a2 >= lo - 0.05 and (hi is None or b2 <= hi + 0.05))
+        heard = [span]
+        short = Counter(job.get("must", [])) - Counter(checker.numbers(span)) if job.get("must") else None
+        second = getattr(checker, "second", None)  # optional second recogniser, asked only when the first one objects
+        if second and (short or found < 0.85 or add * units > max(2, 0.15 * units)):
+            heard.append(second(y16[int(lo * 16000):int((hi if hi is not None else len(y16) / 16000) * 16000)], lang))
+            miss2, add2 = text_rates(plan["turns"][t]["text"], heard[1], lang)
+            found, add = max(found, round(1 - miss2, 2)), min(add, add2)
         bad = []
         if found < (0.9 if lang == "ja" else 0.85):
             bad.append(f"found {found}")
@@ -283,10 +291,9 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
         lo_r, hi_r = (0.6, 1.7) if units >= 6 else (0.4, 2.5)
         if not lo_r <= rr <= hi_r:
             bad.append(f"rate {rr:.2f}")
-        if job.get("must"):  # numbers that have to be heard in the span (checker.numbers)
-            span = " ".join(w for w, a2, b2 in words if a2 >= lo - 0.05 and (hi is None or b2 <= hi + 0.05))
-            if Counter(job["must"]) - Counter(checker.numbers(span)):
-                bad.append("numbers")
+        # numbers that have to be heard by one of the recognisers (checker.numbers)
+        if job.get("must") and all(Counter(job["must"]) - Counter(checker.numbers(x)) for x in heard):
+            bad.append("numbers")
         floor = max(-50, np.percentile(frames_db(y, sr), 95) - 45)
         gap = max([b2 - a2 for a2, b2 in quiet_spans(frames_db(y[int(s * sr):int(e * sr)], sr) < floor, 0.0)] + [0.0])
         if gap > 1.2:
