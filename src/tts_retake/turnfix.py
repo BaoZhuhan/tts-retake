@@ -289,7 +289,8 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
                 bad.append(f"voice own {own} other {other}")
         elif strict:
             bad.append("too short to check the voice")
-        rr = (e - s) / (units * spu) if spu else 1.0
+        said = max(units, len(ar_speech(plan["turns"][t]["text"]).split())) if lang == "ar" else units  # digits are several words
+        rr = (e - s) / (said * spu) if spu else 1.0
         lo_r, hi_r = (0.6, 1.7) if units >= 6 else (0.4, 2.5)
         if not lo_r <= rr <= hi_r:
             bad.append(f"rate {rr:.2f}")
