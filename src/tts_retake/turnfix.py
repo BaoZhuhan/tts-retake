@@ -87,7 +87,9 @@ def ar_speech(text):
 
         def say(m):
             whole, _, frac = m.group(0).partition(".")
-            return f" {num2words(int(whole), lang='ar')}" + (f" فاصلة {num2words(int(frac), lang='ar')}" if frac else "") + " "
+            rest = frac.lstrip("0")  # zeros after the point are said one by one: 1.02 is not 1.2
+            tail = ["صفر"] * (len(frac) - len(rest)) + ([num2words(int(rest), lang="ar")] if rest else [])
+            return f" {num2words(int(whole), lang='ar')}" + (f" فاصلة {' '.join(tail)}" if frac else "") + " "
         text = re.sub(r"\d+(?:\.\d+)?", say, text).replace(" و ", " و")
     except ImportError:
         pass
