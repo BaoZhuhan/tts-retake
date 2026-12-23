@@ -309,9 +309,12 @@ def old_span(f, plan, k, t, y, sr):
     pe = max((r["e"] for r in rows.values() if r["turn"] < t and "e" in r), default=0.0)
     ns = min((r["s"] for r in rows.values() if r["turn"] > t and "s" in r), default=end)
     s, e = rows[t].get("s"), rows[t].get("e")
+    heard = [w for w in read_json(f.chunk(k, "words.json"), {}).get("words", []) if w[1] >= pe - 0.02 and w[2] <= ns + 0.02]
     if s is None:
-        heard = [w for w in read_json(f.chunk(k, "words.json"), {}).get("words", []) if w[1] >= pe - 0.02 and w[2] <= ns + 0.02]
         s, e = (heard[0][1], heard[-1][2]) if heard else ((pe + ns) / 2, (pe + ns) / 2)
+    elif heard and all(rows[u]["found"] >= 0.8 for u in (t - 1, t + 1) if u in rows):
+        # both neighbours fully aligned: all speech between them is this turn, also words the alignment missed
+        s, e = min(s, heard[0][1]), max(e, heard[-1][2])
     o_in = cut_between(y, sr, pe, s)[0] if t > lo else 0.0
     o_out = cut_between(y, sr, e, ns)[0] if t + 1 < hi else end
     return o_in, o_out
