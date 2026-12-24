@@ -199,6 +199,22 @@ def cut_between(y, sr, a, b):
     return a + int(np.argmin(seg)) * HOP + HOP / 2, bool(seg.min() < np.percentile(db, 95) - 30)
 
 
+def turn_cut(y, sr, a, b):
+    """cut_between for the edge of a turn, a and b being word times. Whisper often butts one word against the next, leaving
+    no room: the pause is then searched 0.3 s either side, and only a real one (0.1 s of quiet) counts."""
+    t, quiet = cut_between(y, sr, a, b)
+    if quiet or b - a >= 0.4:
+        return t, quiet
+    db = frames_db(y, sr)
+    lo = max(0.0, (a + b) / 2 - 0.3)
+    seg = db[int(lo / HOP):int(((a + b) / 2 + 0.3) / HOP)]
+    runs = quiet_spans(seg < max(-50, np.percentile(db, 95) - 45), 0.1)
+    if not runs:
+        return t, False
+    s, e = max(runs, key=lambda r: r[1] - r[0])
+    return lo + (s + e) / 2, True
+
+
 def level(y, sr):
     return float(np.percentile(frames_db(y, sr), 75))
 
@@ -312,8 +328,10 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
         gap = max([b2 - a2 for a2, b2 in quiet_spans(frames_db(y[int(s * sr):int(e * sr)], sr) < floor, 0.0)] + [0.0])
         if gap > 1.2:
             bad.append(f"silence {gap:.1f} s")
-        n_in, q1 = cut_between(y, sr, lo, s) if rel > 0 else (0.0, True)
-        n_out, q2 = cut_between(y, sr, e, hi if hi is not None else len(y) / sr)
+        n_in, q1 = turn_cut(y, sr, lo, s) if rel > 0 and s > 0.05 else (0.0, True)  # nothing before a turn that opens the clip
+        n_out, q2 = turn_cut(y, sr, e, hi if hi is not None else len(y) / sr)
+        if not q2 and hi is None and len(y) / sr - e < 1.0:
+            n_out, q2 = len(y) / sr, True  # the last turn of a draw may end where the clip ends
         if not (q1 and q2):
             bad.append("no quiet point to cut at")
         report.append({"d": d.name, "ok": not bad, "why": bad, "found": found, "own": own, "other": other, "rate": round(rr, 2)})

@@ -44,6 +44,15 @@ class TurnfixTest(unittest.TestCase):
         self.assertEqual(turnfix.ar_respell("الأربعين"), "الأَرْبَعين")
         self.assertEqual(turnfix.ar_respell("مائل يوم الأربعاء"), "مائل يوم الأربعاء")
 
+    def test_turn_cut_finds_the_pause_between_butted_word_times(self):
+        sr = 16000
+        tone = 0.3 * np.sin(np.arange(sr) * 0.3).astype(np.float32)
+        y = np.concatenate([tone, np.zeros(sr // 5, dtype=np.float32), tone])
+        t, quiet = turnfix.turn_cut(y, sr, 1.25, 1.25)
+        self.assertTrue(quiet)
+        self.assertTrue(1.0 < t < 1.2)
+        self.assertFalse(turnfix.turn_cut(np.concatenate([tone, tone]), sr, 1.0, 1.0)[1])
+
     def test_cut_is_in_the_pause(self):
         y = bursts([(0.0, 1.0), (1.6, 3.0)], 3.0)
         t, quiet = turnfix.cut_between(y, SR, 0.8, 1.8)
