@@ -75,9 +75,11 @@ def kana_text(text):
 AR_LATIN = dict(zip("abcdefghijklmnopqrstuvwxyz", "إيه بي سي دي إي إف جي إتش آي جيه كيه إل إم إن أو بي كيو آر إس تي يو في دبليو إكس واي زد".split()))
 
 
-def ar_hundreds(text):
-    """Spell "hundred" as it is pronounced: in the usual مائة the alif is silent, and MOSS-TTSD reads it aloud."""
-    return re.sub(r"مائ(?=[ةت])", "مئ", text)
+def ar_respell(text):
+    """Number words MOSS-TTSD misreads in their usual spelling: the silent alif of مائة (hundred) is read aloud, and
+    أربع (four, forty) comes out right only with its vowels written."""
+    text = re.sub(r"مائ(?=[ةت])", "مئ", text)
+    return re.sub(r"أربع(?!ا)", "أَرْبَع", text)  # not الأربعاء, Wednesday
 
 
 def ar_speech(text):
@@ -99,7 +101,7 @@ def ar_speech(text):
         text = re.sub(r"(?<!\S)(و?ال)\s+(?=\S)", r"\1", text)  # the article left before a number joins its first word
     except ImportError:
         pass
-    return ar_hundreds(re.sub(r"[A-Za-z]{2,5}(?![A-Za-z])", lambda m: " ".join(AR_LATIN[c] for c in m.group(0).lower()), text))
+    return ar_respell(re.sub(r"[A-Za-z]{2,5}(?![A-Za-z])", lambda m: " ".join(AR_LATIN[c] for c in m.group(0).lower()), text))
 
 
 def jobs_dir(f, name=None) -> Path:
@@ -123,7 +125,7 @@ def start(f, plan, c, state, rp) -> bool:
         sub.update(turns=ctx, pauses=plan["pauses"][a:b], chunks=[[0, b - a]])
         alt = sub
         if plan["language"] == "ar":
-            sub, alt = (dict(sub, turns=[dict(x, text=say(x["text"])) for x in ctx]) for say in (ar_hundreds, ar_speech))
+            sub, alt = (dict(sub, turns=[dict(x, text=say(x["text"])) for x in ctx]) for say in (ar_respell, ar_speech))
         for j in range(rp["turn_draws"]):
             d = jobs_dir(f, name) / f"t{t}" / f"d{j}"
             d.mkdir(parents=True, exist_ok=True)
