@@ -39,6 +39,10 @@ class TurnfixTest(unittest.TestCase):
     def test_japanese_redo_text_is_kana(self):
         self.assertEqual(turnfix.kana_text("子宮が痛い"), "しきゅうがいたい")
 
+    def test_arabic_hundreds_are_spelled_as_pronounced(self):
+        self.assertEqual(turnfix.ar_hundreds("مائة وثلاثمائة ومائتان"), "مئة وثلاثمئة ومئتان")
+        self.assertEqual(turnfix.ar_hundreds("مائل"), "مائل")
+
     def test_cut_is_in_the_pause(self):
         y = bursts([(0.0, 1.0), (1.6, 3.0)], 3.0)
         t, quiet = turnfix.cut_between(y, SR, 0.8, 1.8)

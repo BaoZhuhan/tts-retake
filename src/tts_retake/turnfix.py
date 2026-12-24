@@ -75,6 +75,11 @@ def kana_text(text):
 AR_LATIN = dict(zip("abcdefghijklmnopqrstuvwxyz", "إيه بي سي دي إي إف جي إتش آي جيه كيه إل إم إن أو بي كيو آر إس تي يو في دبليو إكس واي زد".split()))
 
 
+def ar_hundreds(text):
+    """Spell "hundred" as it is pronounced: in the usual مائة the alif is silent, and MOSS-TTSD reads it aloud."""
+    return re.sub(r"مائ(?=[ةت])", "مئ", text)
+
+
 def ar_speech(text):
     """Arabic synthesis variant: no diacritics or tatweel, numbers and Latin abbreviations written out (MOSS-TTSD garbles
     digits such as 433); needs num2words, else numbers are kept."""
@@ -94,7 +99,7 @@ def ar_speech(text):
         text = re.sub(r"(?<!\S)(و?ال)\s+(?=\S)", r"\1", text)  # the article left before a number joins its first word
     except ImportError:
         pass
-    return re.sub(r"[A-Za-z]{2,5}(?![A-Za-z])", lambda m: " ".join(AR_LATIN[c] for c in m.group(0).lower()), text)
+    return ar_hundreds(re.sub(r"[A-Za-z]{2,5}(?![A-Za-z])", lambda m: " ".join(AR_LATIN[c] for c in m.group(0).lower()), text))
 
 
 def jobs_dir(f, name=None) -> Path:
@@ -116,7 +121,9 @@ def start(f, plan, c, state, rp) -> bool:
         ctx = [dict(x, text=trim(x["text"], i < t - a)) if i != t - a else target for i, x in enumerate(plan["turns"][a:b])]
         sub = {k: plan[k] for k in ("id", "language", "speakers", "order") if k in plan}
         sub.update(turns=ctx, pauses=plan["pauses"][a:b], chunks=[[0, b - a]])
-        alt = dict(sub, turns=[dict(x, text=ar_speech(x["text"])) for x in ctx]) if plan["language"] == "ar" else sub
+        alt = sub
+        if plan["language"] == "ar":
+            sub, alt = (dict(sub, turns=[dict(x, text=say(x["text"])) for x in ctx]) for say in (ar_hundreds, ar_speech))
         for j in range(rp["turn_draws"]):
             d = jobs_dir(f, name) / f"t{t}" / f"d{j}"
             d.mkdir(parents=True, exist_ok=True)
