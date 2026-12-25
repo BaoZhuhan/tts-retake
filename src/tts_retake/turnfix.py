@@ -311,7 +311,7 @@ def score(checker, f, plan, k, t, job, cen, refs, stats):
         if len(seg) >= 8000:
             emb = checker.embed(seg)
             own, other = round(float(emb @ cen[spk]), 3), round(float(emb @ cen[rival]), 3)
-            if own < (0.55 if strict else 0.45) or other > own - (0.1 if strict else 0.05):
+            if own < job.get("floor", 0.55 if strict else 0.45) or other > own - job.get("margin", 0.1 if strict else 0.05):
                 bad.append(f"voice own {own} other {other}")
         elif strict:
             bad.append("too short to check the voice")
